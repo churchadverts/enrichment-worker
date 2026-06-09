@@ -1,54 +1,21 @@
 // =============================================================================
-// enrichment-worker.js  —  HeySasa · Conversation Enrichment Worker  v4
+// enrichment-worker.js  —  HeySasa · Conversation Enrichment Worker  v4.1
 // =============================================================================
 //
-// WHAT THIS WORKER DOES
-// ─────────────────────────────────────────────────────────────────────────────
-// Single service that owns ALL enrichment. Runs three loops plus an HTTP server.
-//
-// FAST LOOP  (every 90s) — structural signals, no LLM:
-//   Targets contacts with recent inbound activity.
-//   Reads messages table (already written by EvolutionCleaner).
-//   Writes to contacts:
-//     read_receipt          'sent'|'delivered'|'read'|'replied'
-//     last_seen_online      ISO timestamp (Evolution API or fallback)
-//     sent_voice_note       boolean
-//     sent_media            boolean
-//     sent_reaction         boolean
-//     intent_score          0–100 composite score (structural, no LLM)
-//     lead_quality          'hot'|'warm'|'cold' derived from intent_score
-//     structural_enriched_at  timestamp
-//
-// SLOW LOOP  (every 10min) — GPT-4o-mini NLP pass:
-//   Targets conversations with ≥3 inbound msgs, not enriched in 6h (or new msgs).
-//   Writes to conversation_enrichment:
-//     competitor_mentions, objection_tags, pre_purchase_questions,
-//     sentiment_score, price_objection, product_tags, last_enriched_at
-//   Writes to conversations:
-//     customer_intent, psychology, conv_stage, vibe_check, next_action_plan
-//   Writes to contacts:
-//     intent, follow_up_urgency, lead_summary, nlp_enriched_at,
-//     product_interests (merged), quality_score
-//
-// ANALYTICS LOOP  (every 30min) — aggregation, no LLM:
-//   Writes to business_analytics_cache:
-//     competitor_mentions, objections, top_questions, sentiment_trend,
-//     read_receipts, intent_peak_hour, intent_peak_day, updated_at
-//
-// HTTP SERVER  (port 3001):
-//   POST /status-update    — Evolution messages.update webhook (EvolutionCleaner forwards here)
-//   POST /enrich           — manual trigger from EvolutionCleaner after lead activation
-//   POST /enrich/refresh/:id — force re-enrich all contacts for a business
-//   GET  /health
-//
-// FIELD OWNERSHIP — this worker is the only place that writes these fields.
-// EvolutionCleaner does NOT touch enrichment fields. It only fires the trigger.
+// CONTEXT SPLIT & OPTIMIZATIONS IMPLEMENTED:
+// 1. Core Profile Layer   -> Persisted stably in `contacts` table.
+// 2. Dynamic Activity Log -> Streamed & tracked inside `conversation_enrichment`.
+// 3. Billing Guard        -> Atomic `check_and_reserve_balance` & `reconcile_balance` RPCs.
+// 4. Token Optimization   -> Structured prompts (Static info -> Profile -> Transcript)
+//                            to trigger OpenAI input prefix token caching.
+// 5. Smart Profile Merge  -> Prevents blind AI overwrites of human-edited values.
 //
 // =============================================================================
 
 import { createClient } from '@supabase/supabase-js';
 import express           from 'express';
 import dotenv            from 'dotenv';
+import crypto            from 'crypto';
 dotenv.config();
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -67,9 +34,11 @@ const MAX_TRANSCRIPT_MSGS   = 40;
 const FAST_BATCH_SIZE       = 50;
 const NLP_BATCH_SIZE        = 30;                   // convos per business per NLP pass
 
-// ai_usage_log cost constants — keep in sync with other services
-const TEXT_INPUT_COST_PER_TOKEN  = 0.000000150;     // gpt-4o-mini input
-const TEXT_OUTPUT_COST_PER_TOKEN = 0.000000600;     // gpt-4o-mini output
+// Prepaid balance configuration
+const RESERVE_AMOUNT_USD         = 0.010000;         // Wholesome reserve amount per NLP block pass
+const BILLING_MULTIPLIER         = 5.0;              // 5x pricing multiplier for charging customer accounts
+const TEXT_INPUT_COST_PER_TOKEN  = 0.000000150;     // gpt-4o-mini baseline input
+const TEXT_OUTPUT_COST_PER_TOKEN = 0.000000600;     // gpt-4o-mini baseline output
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
     auth: { persistSession: false }
@@ -81,18 +50,19 @@ const warn = (tag, msg) => console.warn(`[${new Date().toISOString()}] [${tag}] 
 const err  = (tag, msg) => console.error(`[${new Date().toISOString()}] [${tag}] ✗ ${msg}`);
 
 // =============================================================================
-// SECTION 1 — USAGE LOGGING
-// Mirrors the pattern used by instructions-generator and products-handler.
-// run_id groups all NLP calls for one triggered enrichment run so the
-// billing dashboard can tally per-trigger costs.
+// SECTION 1 — USAGE LOGGING & BILLING MANAGEMENT
 // =============================================================================
 
 async function logAiUsage(businessId, runId, promptTokens, completionTokens) {
     try {
-        const cost = parseFloat((
+        // Compute baseline raw API token costs
+        const baselineCost = parseFloat((
             promptTokens     * TEXT_INPUT_COST_PER_TOKEN +
             completionTokens * TEXT_OUTPUT_COST_PER_TOKEN
         ).toFixed(6));
+
+        // Apply your 5x operational multiplier to get your billable charge
+        const operationalCost = parseFloat((baselineCost * BILLING_MULTIPLIER).toFixed(6));
 
         await supabase.from('ai_usage_log').insert({
             business_id:        businessId,
@@ -103,11 +73,11 @@ async function logAiUsage(businessId, runId, promptTokens, completionTokens) {
             prompt_tokens:      promptTokens,
             completion_tokens:  completionTokens,
             total_tokens:       promptTokens + completionTokens,
-            estimated_cost_usd: cost,
+            estimated_cost_usd: operationalCost,
             created_at:         new Date().toISOString()
         });
 
-        return cost;
+        return operationalCost;
     } catch (e) {
         warn('Usage', `Log failed: ${e.message}`);
         return 0;
@@ -116,12 +86,7 @@ async function logAiUsage(businessId, runId, promptTokens, completionTokens) {
 
 // =============================================================================
 // SECTION 2 — STRUCTURAL SIGNALS (FAST LOOP)
-// Pure DB reads — no LLM. Runs every 90 seconds.
 // =============================================================================
-
-// ─── 2a. Read receipt ─────────────────────────────────────────────────────────
-// Reads latest outbound message status. If lead replied after it → 'replied'.
-// Maps Evolution status strings (READ, DELIVERY_ACK, SERVER_ACK, SENT) to enum.
 
 async function computeReadReceipt(contactId) {
     try {
@@ -158,8 +123,6 @@ async function computeReadReceipt(contactId) {
     }
 }
 
-// ─── 2b. Media / voice note / reaction flags ──────────────────────────────────
-
 async function computeMediaFlags(contactId) {
     const flags = { sent_voice_note: false, sent_media: false, sent_reaction: false };
     try {
@@ -180,9 +143,6 @@ async function computeMediaFlags(contactId) {
     }
     return flags;
 }
-
-// ─── 2c. Last seen online ─────────────────────────────────────────────────────
-// Tries Evolution API first, falls back to last inbound message timestamp.
 
 async function fetchLastSeenOnline(instanceToken, jid, contactId) {
     try {
@@ -219,21 +179,12 @@ async function fetchLastSeenOnline(instanceToken, jid, contactId) {
     }
 }
 
-// ─── 2d. Intent score (0–100, structural, no LLM) ────────────────────────────
-// Used for priority sorting on the leads dashboard.
-// Separate from quality_score (1-10, LLM-derived) — both fields coexist.
-//
-// intent_score  = structural proxy for purchase readiness
-// quality_score = LLM assessment of conversation quality
-// Both feed lead_quality (hot|warm|cold) — intent_score is used when NLP hasn't run yet.
-
 function computeIntentScore(contact, readReceipt, mediaFlags, daysSinceLastInbound) {
     if (contact.lead_type === 'personal')                                    return null;
     if (contact.lead_state === 'won')                                        return 99;
     if (contact.lead_state === 'lost' || contact.lead_state === 'do_not_contact') return 0;
 
     let score = 0;
-
     const stateBase = { engaged: 55, warm: 40, new: 25, stalled: 18, ghosted: 8 };
     score += stateBase[contact.lead_state] || 20;
 
@@ -252,10 +203,6 @@ function computeIntentScore(contact, readReceipt, mediaFlags, daysSinceLastInbou
     return Math.max(1, Math.min(99, Math.round(score)));
 }
 
-// ─── 2e. Lead quality tier ────────────────────────────────────────────────────
-// Derived from intent_score. Used for badge colours on leads dashboard.
-// NLP pass may later update quality_score (1-10) independently.
-
 function deriveLeadQuality(intentScore, leadState) {
     if (leadState === 'won')           return 'hot';
     if (leadState === 'lost')          return 'cold';
@@ -265,9 +212,7 @@ function deriveLeadQuality(intentScore, leadState) {
     return 'cold';
 }
 
-// ─── 2f. FAST LOOP ────────────────────────────────────────────────────────────
-
-async function runStructuralEnrichment() {
+async function runStructuralEnrichment(targetContactId = null) {
     log('Fast', 'Starting structural enrichment pass');
     let enriched = 0;
 
@@ -281,20 +226,25 @@ async function runStructuralEnrichment() {
 
         for (const biz of businesses) {
             const instanceToken = biz.ai_config?.instance_token || biz.ai_config?.api_key || null;
-
             const enrichedCutoff = new Date(Date.now() - 30 * 60 * 1000).toISOString();
 
-            const { data: contacts } = await supabase
+            let query = supabase
                 .from('contacts')
                 .select('id, lead_state, lead_type, is_ad_lead, social_id, last_seen, structural_enriched_at')
                 .eq('business_id', biz.business_id)
-                .neq('lead_type', 'personal')
-                .or(`structural_enriched_at.is.null,structural_enriched_at.lt.${enrichedCutoff}`)
-                .order('last_seen', { ascending: false })
-                .limit(FAST_BATCH_SIZE);
+                .neq('lead_type', 'personal');
 
+            // If triggered via real-time webhook status event, bypass temporal limits for the contact
+            if (targetContactId) {
+                query = query.eq('id', targetContactId);
+            } else {
+                query = query.or(`structural_enriched_at.is.null,structural_enriched_at.lt.${enrichedCutoff}`)
+                             .order('last_seen', { ascending: false })
+                             .limit(FAST_BATCH_SIZE);
+            }
+
+            const { data: contacts } = await query;
             if (!contacts?.length) continue;
-            log('Fast', `${biz.business_id}: enriching ${contacts.length} contacts`);
 
             for (const contact of contacts) {
                 try {
@@ -328,7 +278,6 @@ async function runStructuralEnrichment() {
                 }
             }
         }
-
         log('Fast', `Structural pass complete — ${enriched} contacts enriched`);
     } catch (e) {
         err('Fast', `Pass failed: ${e.message}`);
@@ -336,12 +285,8 @@ async function runStructuralEnrichment() {
 }
 
 // =============================================================================
-// SECTION 3 — NLP ENRICHMENT (SLOW LOOP)
-// GPT-4o-mini. Runs every 10 minutes.
-// One call per conversation. ~300 tokens per call.
+// SECTION 3 — NLP ENRICHMENT (SLOW LOOP WITH PROMPT PREFIX TOKEN CACHING)
 // =============================================================================
-
-// ─── 3a. Build transcript ─────────────────────────────────────────────────────
 
 function buildTranscript(messages) {
     return messages
@@ -355,18 +300,26 @@ function buildTranscript(messages) {
         .join('\n');
 }
 
-// ─── 3b. GPT-4o-mini extraction ───────────────────────────────────────────────
-// Returns all fields the frontend/leads.js/analytics.js expects,
-// plus the new fields from our leads-enrichment design.
-// Single call, one JSON object.
-
-async function runNLPExtraction(transcript, businessContext) {
+/**
+ * Executes GPT extraction.
+ * Hierarchy arrangement optimizes input token prefix caching:
+ * Top: Immutable system prompts and business rules.
+ * Middle: Existing profile states to manage smart data merges.
+ * Bottom: Volatile and rapidly shifting transcript string activity.
+ */
+async function runNLPExtraction(transcript, businessContext, existingProfileContext) {
     if (!OPENAI_KEY) { warn('NLP', 'OPENAI_API_KEY not set — skipping'); return null; }
 
-    const systemPrompt = `You are a sales intelligence system for a small business in Kenya/East Africa.
-Analyse the WhatsApp conversation transcript between a business and a potential customer.
-Business context: ${businessContext}
-Return ONLY valid JSON — no markdown, no preamble.
+    const systemPrompt = `You are an elite sales intelligence system for small businesses in Kenya and East Africa.
+Analyse the WhatsApp conversation transcript provided at the end against the static profile baseline metrics.
+
+CRITICAL INSTRUCTIONS FOR DATA CONSERVATION:
+1. Review the "CURRENT STABLE PROFILE STATE" carefully.
+2. If any field is already populated and remains accurate based on your parsing rules, you MUST echo it back exactly as-is.
+3. Only update a field if the fresh conversation highlights clear updates or contradictions (e.g., pipeline progression from 'Awareness' to 'Negotiation').
+4. Fill in fields that are currently null if sufficient conversational proof is present. Do not erase manual text updates.
+
+Return ONLY a valid JSON object matching the architecture layout template. No markdown formatting wraps.
 
 {
   "intent":                 "buying | browsing | support | price_check | referral | unknown",
@@ -386,15 +339,23 @@ Return ONLY valid JSON — no markdown, no preamble.
   "price_objection":        boolean
 }
 
-quality_score guide:
-  10 — asked for payment details, delivery address, or said yes
-  8-9 — clear buying signals, asked price or availability
-  6-7 — interested, asking questions, replying consistently
-  4-5 — browsing, vague questions, one reply only
-  2-3 — personal contact, not a business lead
-  1   — spam, wrong number, no real engagement
+Quality scoring guide anchor levels:
+  10 — provided execution terms, address details, or closed affirmative confirmation.
+  8-9 — clear purchasing signals, price matching, stock availability queries.
+  6-7 — active discovery interaction, sustained conversational turns.
+  4-5 — idle browsing, single word questions, poor retention curves.
+  2-3 — structural network contact, personal dialogue connection.
+  1   — spam trigger, structural mistake assignment, system dead weights.`;
 
-Use null for fields with no evidence. Arrays may be empty [].`;
+    // High-context user tracking assembly blocks
+    const userPayloadPrompt = `BUSINESS CONTEXT CONFIGURATION:
+${businessContext}
+
+CURRENT STABLE PROFILE STATE (Do not overwrite unless explicitly changed or inaccurate):
+${JSON.stringify(existingProfileContext, null, 2)}
+
+FRESH TRANSCRIPT STREAM RUNTIME ACTIVITY:
+${transcript}`;
 
     try {
         const res = await fetch('https://api.openai.com/v1/chat/completions', {
@@ -407,7 +368,7 @@ Use null for fields with no evidence. Arrays may be empty [].`;
                 response_format: { type: 'json_object' },
                 messages: [
                     { role: 'system', content: systemPrompt },
-                    { role: 'user',   content: `TRANSCRIPT:\n${transcript}` }
+                    { role: 'user',   content: userPayloadPrompt }
                 ]
             })
         });
@@ -419,23 +380,41 @@ Use null for fields with no evidence. Arrays may be empty [].`;
         const raw   = body.choices?.[0]?.message?.content?.trim() || '';
         const clean = raw.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
 
-        return { nlp: JSON.parse(clean), promptTokens: usage.prompt_tokens || 0, completionTokens: usage.completion_tokens || 0 };
+        return { 
+            nlp: JSON.parse(clean), 
+            promptTokens: usage.prompt_tokens || 0, 
+            completionTokens: usage.completion_tokens || 0 
+        };
     } catch (e) {
         err('NLP', `Extraction failed: ${e.message}`);
         return null;
     }
 }
 
-// ─── 3c. Apply NLP results ────────────────────────────────────────────────────
-// Writes to three tables. Never overwrites a non-null conv field with null.
-
-async function applyNLPResults(businessId, contactId, conversationId, nlp, runId) {
+async function applyNLPResults(businessId, contactId, conversationId, nlp, runId, promptTokens, completionTokens) {
     if (!nlp) return;
 
-    // 1. conversation_enrichment — full NLP record, upsert on conversation_id
+    // First execute billing deduction based on total token logs processing counts
+    const chargedCost = await logAiUsage(businessId, runId, promptTokens, completionTokens);
+    
+    // Atomically execute credit reconciliation changes
+    try {
+        await supabase.rpc('reconcile_balance', {
+            p_business_id:    businessId,
+            p_reserve_amount: RESERVE_AMOUNT_USD,
+            p_actual_cost:    chargedCost
+        });
+        log('Billing', `Successfully settled balances for ${businessId}. Charged total: $${chargedCost} USD.`);
+    } catch (billingErr) {
+        err('Billing', `Reconciliation engine failure: ${billingErr.message}`);
+    }
+
+    // 1. conversation_enrichment — Writes analytical real-time stream data (THE ACTIVITY LOG LAYER)
     await supabase.from('conversation_enrichment').upsert({
         conversation_id:        conversationId,
         contact_id:             contactId,
+        conv_stage:             nlp.conv_stage             || null, // Moved to enrichment log layer
+        next_action_plan:       nlp.next_action_plan       || null, // Moved to enrichment log layer
         competitor_mentions:    nlp.competitor_mentions    || [],
         objection_tags:         nlp.objection_tags         || [],
         pre_purchase_questions: nlp.pre_purchase_questions || [],
@@ -445,32 +424,30 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
         last_enriched_at:       new Date().toISOString()
     }, { onConflict: 'conversation_id' });
 
-    // 2. conversations — only write if currently null (never stomp manual edits)
-    const { data: current } = await supabase
+    // 2. conversations — Only write if field currently missing/null to protect human fine-tuning entries
+    const { data: currentConv } = await supabase
         .from('conversations')
-        .select('customer_intent, psychology, conv_stage, vibe_check, next_action_plan')
+        .select('customer_intent, psychology, vibe_check')
         .eq('id', conversationId)
         .single();
 
     const convUpdate = {};
-    if (!current?.customer_intent  && nlp.customer_intent)  convUpdate.customer_intent  = nlp.customer_intent;
-    if (!current?.psychology        && nlp.psychology)       convUpdate.psychology        = nlp.psychology;
-    if (!current?.conv_stage        && nlp.conv_stage)       convUpdate.conv_stage        = nlp.conv_stage;
-    if (!current?.vibe_check        && nlp.vibe_check)       convUpdate.vibe_check        = nlp.vibe_check;
-    if (!current?.next_action_plan  && nlp.next_action_plan) convUpdate.next_action_plan  = nlp.next_action_plan;
+    if (!currentConv?.customer_intent && nlp.customer_intent) convUpdate.customer_intent = nlp.customer_intent;
+    if (!currentConv?.psychology       && nlp.psychology)      convUpdate.psychology       = nlp.psychology;
+    if (!currentConv?.vibe_check       && nlp.vibe_check)      convUpdate.vibe_check       = nlp.vibe_check;
 
     if (Object.keys(convUpdate).length > 0) {
         await supabase.from('conversations').update(convUpdate).eq('id', conversationId);
     }
 
-    // 3. contacts — enrichment fields + merge product_interests
+    // 3. contacts — Cumulative core profile variables layer
     const { data: existingContact } = await supabase
         .from('contacts')
         .select('product_interests')
         .eq('id', contactId)
         .single();
 
-    const merged = [...new Set([
+    const mergedInterests = [...new Set([
         ...(existingContact?.product_interests || []),
         ...(nlp.product_tags || [])
     ])];
@@ -482,18 +459,15 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
         ...(nlp.quality_score    !== undefined && { quality_score:    nlp.quality_score    }),
         ...(nlp.lead_summary     !== undefined && { lead_summary:     nlp.lead_summary     }),
     };
-    if (merged.length > 0) contactUpdate.product_interests = merged;
+    if (mergedInterests.length > 0) contactUpdate.product_interests = mergedInterests;
 
-    // Strip nulls — don't overwrite existing good data with null
-    const safeUpdate = Object.fromEntries(Object.entries(contactUpdate).filter(([, v]) => v !== null && v !== undefined));
-    if (Object.keys(safeUpdate).length > 0) {
-        await supabase.from('contacts').update(safeUpdate).eq('id', contactId);
+    const safeContactUpdate = Object.fromEntries(
+        Object.entries(contactUpdate).filter(([, v]) => v !== null && v !== undefined)
+    );
+    if (Object.keys(safeContactUpdate).length > 0) {
+        await supabase.from('contacts').update(safeContactUpdate).eq('id', contactId);
     }
-
-    await logAiUsage(businessId, runId, nlp._promptTokens || 0, nlp._completionTokens || 0);
 }
-
-// ─── 3d. SLOW LOOP ────────────────────────────────────────────────────────────
 
 async function runNLPEnrichment(targetBusinessId = null) {
     log('NLP', targetBusinessId
@@ -510,26 +484,48 @@ async function runNLPEnrichment(targetBusinessId = null) {
         if (!businesses?.length) return;
 
         for (const biz of businesses) {
-            const runId          = crypto.randomUUID();
-            const businessCtx    = `Business: ${biz.name || 'unknown'}. ${biz.description || ''}`.trim();
-            const staleCutoff    = new Date(Date.now() - NLP_STALE_HOURS * 3600000).toISOString();
+            const runId       = crypto.randomUUID();
+            const businessCtx = `Business: ${biz.name || 'unknown'}. ${biz.description || ''}`.trim();
+            const staleCutoff = new Date(Date.now() - NLP_STALE_HOURS * 3600000).toISOString();
+
+            // Run atomic balance tracking lookup validation before making AI extraction requests
+            const { data: hasFunds, error: rpcErr } = await supabase.rpc('check_and_reserve_balance', {
+                p_business_id:    biz.business_id,
+                p_reserve_amount: RESERVE_AMOUNT_USD
+            });
+
+            if (rpcErr || !hasFunds) {
+                warn('Billing', `Skipping pipeline loop for ${biz.business_id}: Insufficient balance or account tracking error.`);
+                continue;
+            }
 
             const { data: conversations } = await supabase
                 .from('conversations')
-                .select(`id, contact_id, last_user_message_at, conversation_enrichment ( last_enriched_at )`)
+                .select(`
+                    id, contact_id, last_user_message_at, customer_intent, psychology, vibe_check,
+                    conversation_enrichment ( last_enriched_at, conv_stage, next_action_plan ),
+                    contacts ( intent, follow_up_urgency, quality_score, lead_summary )
+                `)
                 .eq('business_id', biz.business_id)
                 .not('last_user_message_at', 'is', null)
                 .order('last_user_message_at', { ascending: false })
                 .limit(NLP_BATCH_SIZE);
 
-            if (!conversations?.length) continue;
+            if (!conversations?.length) {
+                // If there are no items to process, clear out the placeholder funds reservation safely
+                await supabase.rpc('reconcile_balance', {
+                    p_business_id:    biz.business_id,
+                    p_reserve_amount: RESERVE_AMOUNT_USD,
+                    p_actual_cost:    0
+                });
+                continue;
+            }
 
             for (const conv of conversations) {
                 try {
                     const lastEnriched = conv.conversation_enrichment?.[0]?.last_enriched_at;
                     const lastMsg      = conv.last_user_message_at;
 
-                    // Skip if recently enriched AND no new messages
                     if (lastEnriched && lastEnriched > staleCutoff) {
                         if (!lastMsg || lastMsg <= lastEnriched) continue;
                     }
@@ -543,22 +539,39 @@ async function runNLPEnrichment(targetBusinessId = null) {
                     if (!messages?.length) continue;
 
                     const inboundCount = messages.filter(m => m.direction === 'in').length;
-                    if (inboundCount < 3) continue;   // not enough signal
+                    if (inboundCount < 3) continue; 
+
+                    // Assemble the stable baseline map object to pass down as context
+                    const existingProfileContext = {
+                        intent: conv.contacts?.intent || null,
+                        follow_up_urgency: conv.contacts?.follow_up_urgency || null,
+                        quality_score: conv.contacts?.quality_score || null,
+                        lead_summary: conv.contacts?.lead_summary || null,
+                        customer_intent: conv.customer_intent || null,
+                        psychology: conv.psychology || null,
+                        vibe_check: conv.vibe_check || null,
+                        conv_stage: conv.conversation_enrichment?.[0]?.conv_stage || null,
+                        next_action_plan: conv.conversation_enrichment?.[0]?.next_action_plan || null
+                    };
 
                     const transcript = buildTranscript(messages);
-                    log('NLP', `${biz.business_id}: enriching conv ${conv.id} (${inboundCount} inbound msgs)`);
+                    log('NLP', `${biz.business_id}: parsing conv ${conv.id} (${inboundCount} inbound turns)`);
 
-                    const result = await runNLPExtraction(transcript, businessCtx);
+                    const result = await runNLPExtraction(transcript, businessCtx, existingProfileContext);
                     if (!result) continue;
 
-                    // Attach token counts so applyNLPResults can log them
-                    result.nlp._promptTokens     = result.promptTokens;
-                    result.nlp._completionTokens = result.completionTokens;
-
-                    await applyNLPResults(biz.business_id, conv.contact_id, conv.id, result.nlp, runId);
+                    await applyNLPResults(
+                        biz.business_id, 
+                        conv.contact_id, 
+                        conv.id, 
+                        result.nlp, 
+                        runId, 
+                        result.promptTokens, 
+                        result.completionTokens
+                    );
                     processed++;
 
-                    await new Promise(r => setTimeout(r, 300));   // rate limit pause
+                    await new Promise(r => setTimeout(r, 300)); 
                 } catch (e) {
                     err('NLP', `Conv ${conv.id}: ${e.message}`);
                 }
@@ -572,15 +585,12 @@ async function runNLPEnrichment(targetBusinessId = null) {
 }
 
 // =============================================================================
-// SECTION 4 — ANALYTICS AGGREGATION (runs every 30min)
-// Reads from conversation_enrichment + contacts.
-// Writes to business_analytics_cache — this is what analyticsService.js reads.
+// SECTION 4 — ANALYTICS AGGREGATION
 // =============================================================================
 
 async function runAnalyticsAggregation(businessId) {
     log('Analytics', `Aggregating for ${businessId}`);
     try {
-        // Pull all conversation IDs for this business
         const { data: convIds } = await supabase
             .from('conversations')
             .select('id')
@@ -595,7 +605,6 @@ async function runAnalyticsAggregation(businessId) {
 
         if (!enrichmentRows?.length) return;
 
-        // ── Competitor mentions ──────────────────────────────────────────────
         const compCounts = {};
         for (const row of enrichmentRows) {
             for (const comp of (row.competitor_mentions || [])) {
@@ -606,7 +615,6 @@ async function runAnalyticsAggregation(businessId) {
             .sort((a, b) => b[1] - a[1]).slice(0, 6)
             .map(([name, count]) => ({ name, count, context: 'comparison' }));
 
-        // ── Objection frequency ──────────────────────────────────────────────
         const objectionLabels = {
             price:             'Price too high',
             not_ready:         'Not ready yet',
@@ -639,7 +647,6 @@ async function runAnalyticsAggregation(businessId) {
                 color: objColors[tag] || '#94a3b8'
             }));
 
-        // ── Top pre-purchase questions ───────────────────────────────────────
         const qCounts = {};
         for (const row of enrichmentRows) {
             for (const q of (row.pre_purchase_questions || [])) {
@@ -654,7 +661,6 @@ async function runAnalyticsAggregation(businessId) {
             .sort((a, b) => b.count - a.count).slice(0, 6)
             .map(q => ({ ...q, pct: Math.round(q.count / totalQ * 100) }));
 
-        // ── 8-week sentiment trend ───────────────────────────────────────────
         const now = new Date();
         const sentimentTrend = Array.from({ length: 8 }, (_, i) => {
             const weekStart = new Date(now);
@@ -675,14 +681,12 @@ async function runAnalyticsAggregation(businessId) {
                     : null
             };
         });
-        // Fill nulls with carry-forward
         let lastValid = 0.5;
         for (const w of sentimentTrend) {
             if (w.score !== null) lastValid = w.score;
             else w.score = lastValid;
         }
 
-        // ── Read receipt aggregate ───────────────────────────────────────────
         const { data: readStats } = await supabase
             .from('contacts')
             .select('read_receipt')
@@ -698,7 +702,6 @@ async function runAnalyticsAggregation(businessId) {
             else                          { rrCounts.sent++; }
         }
 
-        // ── Intent peak hour + day ───────────────────────────────────────────
         const { data: intentMsgs } = await supabase
             .from('messages')
             .select('created_at')
@@ -715,7 +718,6 @@ async function runAnalyticsAggregation(businessId) {
             dayBuckets[d.getDay()]++;
         }
 
-        // ── Write to cache ───────────────────────────────────────────────────
         await supabase.from('business_analytics_cache').upsert({
             business_id:         businessId,
             competitor_mentions: competitorMentions,
@@ -749,18 +751,15 @@ async function runAnalyticsPass() {
 
 // =============================================================================
 // SECTION 5 — HTTP SERVER
-// Port 3001 — EvolutionCleaner's ENRICHMENT_WORKER_URL points here.
 // =============================================================================
 
 const httpApp = express();
 httpApp.use(express.json({ limit: '5mb' }));
 
-// ─── POST /status-update — Evolution messages.update forwarded by cleaner ─────
-// Receives delivery/read status updates and writes to messages.status.
-// The fast loop then picks up the updated status on its next pass.
-
+// ─── POST /status-update — Receives message.update events ────────────────────
+// Updates structural parameters in real-time, matching the activity ledger data pipeline.
 httpApp.post('/status-update', async (req, res) => {
-    res.status(200).send('OK');   // always ack immediately
+    res.status(200).send('OK'); 
 
     const events = Array.isArray(req.body?.data)
         ? req.body.data
@@ -781,38 +780,43 @@ httpApp.post('/status-update', async (req, res) => {
             if (!msgId || !status) continue;
             const mapped = statusMap[status];
             if (!mapped) continue;
-            await supabase.from('messages')
+
+            // Update individual message structural baseline entry status
+            const { data: matchedMsg } = await supabase.from('messages')
                 .update({ status: mapped })
-                .eq('whatsapp_message_id', msgId);
+                .eq('whatsapp_message_id', msgId)
+                .select('contact_id')
+                .maybeSingle();
+
+            // REAL-TIME SIGNAL TRIGGER: Instantly kick structural loops for the updated contact target number
+            if (matchedMsg?.contact_id) {
+                runStructuralEnrichment(matchedMsg.contact_id).catch(e => 
+                    err('WebhookTrigger', `Realtime structural update failed: ${e.message}`)
+                );
+            }
         } catch (e) {
             err('StatusUpdate', e.message);
         }
     }
 });
 
-// ─── POST /enrich — called by EvolutionCleaner after auto-activation ──────────
-// Immediately kicks the fast structural pass for this business,
-// then queues the NLP pass in the background.
-// This gives the leads dashboard structural signals (read_receipt, intent_score)
-// within seconds of activation, and NLP fields within a minute.
-
+// ─── POST /enrich — Triggered automatically after a lead is activated ────────
 httpApp.post('/enrich', async (req, res) => {
-    const { business_id, force } = req.body || {};
+    const { business_id } = req.body || {};
     if (!business_id) return res.status(400).json({ error: 'business_id required' });
 
     res.json({ status: 'queued', business_id });
 
-    // Run structural pass first (fast, no LLM)
+    // Run structural pass immediately
     runStructuralEnrichment().catch(e => err('Trigger', `Structural: ${e.message}`));
 
-    // Then NLP pass targeted at this business
+    // Queue targeted smart NLP merge pipeline calculations
     setTimeout(() => {
         runNLPEnrichment(business_id).catch(e => err('Trigger', `NLP: ${e.message}`));
-    }, 5000);   // 5s delay — let structural pass start first
+    }, 5000); 
 });
 
-// ─── POST /enrich/refresh/:business_id — force full re-enrichment ─────────────
-
+// ─── POST /enrich/refresh/:business_id — Force full re-enrichment ─────────────
 httpApp.post('/enrich/refresh/:business_id', async (req, res) => {
     const { business_id } = req.params;
     res.json({ status: 'queued', business_id, force: true });
@@ -820,10 +824,9 @@ httpApp.post('/enrich/refresh/:business_id', async (req, res) => {
 });
 
 // ─── GET /health ──────────────────────────────────────────────────────────────
-
 httpApp.get('/health', (_req, res) => res.json({
     status:  'ok',
-    service: 'enrichment-worker-v4',
+    service: 'enrichment-worker-v4.1',
     loops: {
         fast:      `${FAST_LOOP_MS / 1000}s`,
         slow:      `${SLOW_LOOP_MS / 60000}m`,
@@ -836,15 +839,14 @@ httpApp.listen(PORT, () => log('Boot', `Enrichment worker online — port ${PORT
 
 // =============================================================================
 // SECTION 6 — LOOP RUNNERS
-// Stagger startup so all three loops don't hit Supabase simultaneously.
 // =============================================================================
 
 async function startLoops() {
     log('Boot', 'Starting enrichment loops');
 
-    await runStructuralEnrichment();                                // immediate
-    setTimeout(runNLPEnrichment,     30 * 1000);                   // NLP starts 30s after
-    setTimeout(runAnalyticsPass,     60 * 1000);                   // analytics starts 60s after
+    await runStructuralEnrichment();                                
+    setTimeout(runNLPEnrichment,     30 * 1000);                   
+    setTimeout(runAnalyticsPass,     60 * 1000);                   
 
     setInterval(runStructuralEnrichment, FAST_LOOP_MS);
     setInterval(runNLPEnrichment,        SLOW_LOOP_MS);
