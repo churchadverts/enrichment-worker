@@ -1,14 +1,16 @@
 // =============================================================================
-// enrichment-worker.js  —  HeySasa · Conversation Enrichment Worker  v4.1
+// enrichment-worker.js  —  HeySasa · Conversation Enrichment Worker  v4.2
 // =============================================================================
 //
-// CONTEXT SPLIT & OPTIMIZATIONS IMPLEMENTED:
+// CONTEXT SPLIT & ALL OPTIMIZATIONS UNIFIED:
 // 1. Core Profile Layer   -> Persisted stably in `contacts` table.
 // 2. Dynamic Activity Log -> Streamed & tracked inside `conversation_enrichment`.
 // 3. Billing Guard        -> Atomic `check_and_reserve_balance` & `reconcile_balance` RPCs.
-// 4. Token Optimization   -> Structured prompts (Static info -> Profile -> Transcript)
+// 4. Usage Multiplier     -> 5x operational scaling factor applied to raw AI costs.
+// 5. Token Optimization   -> Structured prompts (Static info -> Catalog -> Profile -> Transcript)
 //                            to trigger OpenAI input prefix token caching.
-// 5. Smart Profile Merge  -> Prevents blind AI overwrites of human-edited values.
+// 6. Real-time Trigger    -> Webhook receipts instantly execute targeted structural checks.
+// 7. Dynamic Catalog Match-> Matches rough customer intent names to explicit database Product IDs.
 //
 // =============================================================================
 
@@ -234,7 +236,7 @@ async function runStructuralEnrichment(targetContactId = null) {
                 .eq('business_id', biz.business_id)
                 .neq('lead_type', 'personal');
 
-            // If triggered via real-time webhook status event, bypass temporal limits for the contact
+            // If real-time trigger event targets a specific contact, bypass batch/time cutoff limits
             if (targetContactId) {
                 query = query.eq('id', targetContactId);
             } else {
@@ -307,7 +309,7 @@ function buildTranscript(messages) {
  * Middle: Existing profile states to manage smart data merges.
  * Bottom: Volatile and rapidly shifting transcript string activity.
  */
-async function runNLPExtraction(transcript, businessContext, existingProfileContext) {
+async function runNLPExtraction(transcript, businessContext, productsCatalog, existingProfileContext) {
     if (!OPENAI_KEY) { warn('NLP', 'OPENAI_API_KEY not set — skipping'); return null; }
 
     const systemPrompt = `You are an elite sales intelligence system for small businesses in Kenya and East Africa.
@@ -318,6 +320,12 @@ CRITICAL INSTRUCTIONS FOR DATA CONSERVATION:
 2. If any field is already populated and remains accurate based on your parsing rules, you MUST echo it back exactly as-is.
 3. Only update a field if the fresh conversation highlights clear updates or contradictions (e.g., pipeline progression from 'Awareness' to 'Negotiation').
 4. Fill in fields that are currently null if sufficient conversational proof is present. Do not erase manual text updates.
+
+PRODUCT CATALOG MATCHING RULES:
+Cross-reference conversation mentions with the "Available Business Products Catalog".
+If they talk about an item:
+- Match its exact product_id and name if found.
+- If no catalog match exists, infer the rough item name they want, use null for product_id, and explicitly flag match_status as "no match".
 
 Return ONLY a valid JSON object matching the architecture layout template. No markdown formatting wraps.
 
@@ -335,6 +343,13 @@ Return ONLY a valid JSON object matching the architecture layout template. No ma
   "objection_tags":         ["price | not_ready | found_elsewhere | needs_more_info | trust_concerns | size_availability"],
   "pre_purchase_questions": ["verbatim questions before buying (max 5)"],
   "product_tags":           ["product categories mentioned"],
+  "matched_products":       [
+    {
+      "product_id": "Exact product ID string from catalog if matched, otherwise null",
+      "product_name": "Exact product name from catalog if matched, otherwise write the rough/inferred item name they want",
+      "match_status": "matched | no match"
+    }
+  ],
   "sentiment_score":        number -1.0 to 1.0,
   "price_objection":        boolean
 }
@@ -347,9 +362,12 @@ Quality scoring guide anchor levels:
   2-3 — structural network contact, personal dialogue connection.
   1   — spam trigger, structural mistake assignment, system dead weights.`;
 
-    // High-context user tracking assembly blocks
+    // High-context user tracking assembly blocks organized for strict prefix-cache compliance
     const userPayloadPrompt = `BUSINESS CONTEXT CONFIGURATION:
 ${businessContext}
+
+AVAILABLE BUSINESS PRODUCTS CATALOG:
+${productsCatalog || 'No products registered.'}
 
 CURRENT STABLE PROFILE STATE (Do not overwrite unless explicitly changed or inaccurate):
 ${JSON.stringify(existingProfileContext, null, 2)}
@@ -363,7 +381,7 @@ ${transcript}`;
             headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENAI_KEY}` },
             body: JSON.stringify({
                 model:       'gpt-4o-mini',
-                max_tokens:  700,
+                max_tokens:  850,
                 temperature: 0.1,
                 response_format: { type: 'json_object' },
                 messages: [
@@ -413,14 +431,15 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
     await supabase.from('conversation_enrichment').upsert({
         conversation_id:        conversationId,
         contact_id:             contactId,
-        conv_stage:             nlp.conv_stage             || null, // Moved to enrichment log layer
-        next_action_plan:       nlp.next_action_plan       || null, // Moved to enrichment log layer
+        conv_stage:             nlp.conv_stage             || null,
+        next_action_plan:       nlp.next_action_plan       || null,
         competitor_mentions:    nlp.competitor_mentions    || [],
         objection_tags:         nlp.objection_tags         || [],
         pre_purchase_questions: nlp.pre_purchase_questions || [],
         sentiment_score:        nlp.sentiment_score        ?? null,
         price_objection:        nlp.price_objection        || false,
         product_tags:           nlp.product_tags           || [],
+        matched_products:       nlp.matched_products       || [],
         last_enriched_at:       new Date().toISOString()
     }, { onConflict: 'conversation_id' });
 
@@ -443,13 +462,15 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
     // 3. contacts — Cumulative core profile variables layer
     const { data: existingContact } = await supabase
         .from('contacts')
-        .select('product_interests')
+        .select('product_interests, lead_type')
         .eq('id', contactId)
         .single();
 
+    const matchedNames = (nlp.matched_products || []).map(p => p.product_name);
     const mergedInterests = [...new Set([
         ...(existingContact?.product_interests || []),
-        ...(nlp.product_tags || [])
+        ...(nlp.product_tags || []),
+        ...matchedNames
     ])];
 
     const contactUpdate = {
@@ -461,6 +482,11 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
     };
     if (mergedInterests.length > 0) contactUpdate.product_interests = mergedInterests;
 
+    // Promote contact safely from pending_analysis based on AI precision vetting markers
+    if (existingContact?.lead_type === 'pending_analysis' || existingContact?.lead_type === 'pending') {
+        contactUpdate.lead_type = nlp.quality_score >= 3 ? 'business' : 'junk';
+    }
+
     const safeContactUpdate = Object.fromEntries(
         Object.entries(contactUpdate).filter(([, v]) => v !== null && v !== undefined)
     );
@@ -470,10 +496,7 @@ async function applyNLPResults(businessId, contactId, conversationId, nlp, runId
 }
 
 async function runNLPEnrichment(targetBusinessId = null) {
-    log('NLP', targetBusinessId
-        ? `Starting targeted NLP pass for ${targetBusinessId}`
-        : 'Starting NLP enrichment pass'
-    );
+    log('NLP', targetBusinessId ? `Starting targeted NLP pass for ${targetBusinessId}` : 'Starting NLP enrichment pass');
     let processed = 0;
 
     try {
@@ -499,6 +522,14 @@ async function runNLPEnrichment(targetBusinessId = null) {
                 continue;
             }
 
+            // Fetch product catalog array records to inject context into match parameters
+            const { data: products } = await supabase
+                .from('products')
+                .select('id, name')
+                .eq('business_id', biz.business_id);
+
+            const productsCatalog = (products || []).map(p => `- ID: ${p.id} | Name: ${p.name}`).join('\n');
+
             const { data: conversations } = await supabase
                 .from('conversations')
                 .select(`
@@ -512,7 +543,7 @@ async function runNLPEnrichment(targetBusinessId = null) {
                 .limit(NLP_BATCH_SIZE);
 
             if (!conversations?.length) {
-                // If there are no items to process, clear out the placeholder funds reservation safely
+                // Release the token reservation safely if there are no items to process
                 await supabase.rpc('reconcile_balance', {
                     p_business_id:    biz.business_id,
                     p_reserve_amount: RESERVE_AMOUNT_USD,
@@ -557,7 +588,7 @@ async function runNLPEnrichment(targetBusinessId = null) {
                     const transcript = buildTranscript(messages);
                     log('NLP', `${biz.business_id}: parsing conv ${conv.id} (${inboundCount} inbound turns)`);
 
-                    const result = await runNLPExtraction(transcript, businessCtx, existingProfileContext);
+                    const result = await runNLPExtraction(transcript, businessCtx, productsCatalog, existingProfileContext);
                     if (!result) continue;
 
                     await applyNLPResults(
@@ -757,7 +788,6 @@ const httpApp = express();
 httpApp.use(express.json({ limit: '5mb' }));
 
 // ─── POST /status-update — Receives message.update events ────────────────────
-// Updates structural parameters in real-time, matching the activity ledger data pipeline.
 httpApp.post('/status-update', async (req, res) => {
     res.status(200).send('OK'); 
 
@@ -781,14 +811,13 @@ httpApp.post('/status-update', async (req, res) => {
             const mapped = statusMap[status];
             if (!mapped) continue;
 
-            // Update individual message structural baseline entry status
             const { data: matchedMsg } = await supabase.from('messages')
                 .update({ status: mapped })
                 .eq('whatsapp_message_id', msgId)
                 .select('contact_id')
                 .maybeSingle();
 
-            // REAL-TIME SIGNAL TRIGGER: Instantly kick structural loops for the updated contact target number
+            // REAL-TIME SIGNAL TRIGGER: Instantly run structural loops for the active targeted contact row
             if (matchedMsg?.contact_id) {
                 runStructuralEnrichment(matchedMsg.contact_id).catch(e => 
                     err('WebhookTrigger', `Realtime structural update failed: ${e.message}`)
@@ -800,17 +829,15 @@ httpApp.post('/status-update', async (req, res) => {
     }
 });
 
-// ─── POST /enrich — Triggered automatically after a lead is activated ────────
+// ─── POST /enrich — Triggered automatically after a lead activation event ────
 httpApp.post('/enrich', async (req, res) => {
     const { business_id } = req.body || {};
     if (!business_id) return res.status(400).json({ error: 'business_id required' });
 
     res.json({ status: 'queued', business_id });
 
-    // Run structural pass immediately
     runStructuralEnrichment().catch(e => err('Trigger', `Structural: ${e.message}`));
 
-    // Queue targeted smart NLP merge pipeline calculations
     setTimeout(() => {
         runNLPEnrichment(business_id).catch(e => err('Trigger', `NLP: ${e.message}`));
     }, 5000); 
@@ -826,7 +853,7 @@ httpApp.post('/enrich/refresh/:business_id', async (req, res) => {
 // ─── GET /health ──────────────────────────────────────────────────────────────
 httpApp.get('/health', (_req, res) => res.json({
     status:  'ok',
-    service: 'enrichment-worker-v4.1',
+    service: 'enrichment-worker-v4.2',
     loops: {
         fast:      `${FAST_LOOP_MS / 1000}s`,
         slow:      `${SLOW_LOOP_MS / 60000}m`,
